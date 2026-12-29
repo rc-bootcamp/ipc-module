@@ -13,6 +13,11 @@ pip install ipc-module
 
 Alternatively, you can use various project management tools (such as `uv`, `poetry`, `pipenv`, etc.) to install it.
 
+### CuPy on NVIDIA GPUs
+
+Follow the [official CuPy installation guide](https://docs.cupy.dev/en/stable/install.html) to choose the CuPy package for your CUDA environment.
+If you install a CUDA-specific CuPy wheel, install plain `ipc-module` rather than `ipc-module[gpu]` to avoid installing a second CuPy package.
+
 ## Usage
 
 In short, IPC is a metric that evaluates how much a system can process input time-series information.
@@ -61,7 +66,7 @@ print(f"shape of xs: {xs.shape}")
     shape of xs: (101000, 20, 100)
 
 
-The response of the ESN, with spectral radius varying from 0.1 to 2.0 in 0.1 steps, is stored, so the shape of `xs` is `(100000, 20, 100)`.
+The response of the ESN, with spectral radius varying from 0.1 to 2.0 in 0.1 steps, is stored, so the shape of `xs` is `(101000, 20, 100)`.
 In the next cell, we measure the IPC for this response `xs` all at once.
 Besides `numpy`, `pytorch` and `cupy` can also be used for fast computation on a GPU.
 This calculation is done using the [`profiler.UnivariateProfiler`](profiler.md#ipc_module.profiler.UnivariateProfiler) class as follows:
@@ -101,8 +106,18 @@ profiler = UnivariateProfiler(
 ```
 
 In IPC, transformations of the input time series are calculated by varying the degree, which represents the strength of nonlinearity, and the delay of the input.
-The [`calc`](profiler.md#ipc_module.profiler.UnivariateProfiler.calc) method calculates the IPC by specifying the degree and the corresponding maximum delay.
+The [`calc`](profiler.md#ipc_module.profiler.UnivariateProfiler.calc) method calculates IPC for the specified degree and delay range.
 The results can be saved in `npz` format using the [`save`](profiler.md#ipc_module.profiler.UnivariateViewer.save) method.
+NPZ metadata must not require Python object arrays.
+Only load joblib results from trusted sources.
+
+`delay_max` is the number of delays to try, not the largest delay.
+By default, a value of `5` tries delays `0` through `4`.
+The largest delay cannot exceed the profiler's `offset`.
+Set `surrogate_num=0` to report IPC without surrogate thresholding.
+
+Rank is estimated from the singular values of the state samples after `offset`.
+Recomputing results from version 1.0.1 may change the reported rank and IPC, especially for differently scaled state data.
 
 
 ```python

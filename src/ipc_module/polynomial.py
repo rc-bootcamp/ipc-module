@@ -9,6 +9,8 @@ import math
 import sys
 import warnings
 
+from .helper import _as_float_array, _center, import_backend
+
 
 class BasePolynomial(object):
     """
@@ -137,7 +139,7 @@ class Laguerre(BasePolynomial):
         self.caches[0] = 1
         self.caches[1] = (a + 1) - self.xs
 
-    def __getitem__(self, n: int):
+    def calc(self, n: int):
         a = self.a
         res = ((2 * n - 1 + a) / n) * self[n - 1]
         res -= (1 / n) * self.xs * self[n - 1]
@@ -186,8 +188,9 @@ class GramSchmidt(BasePolynomial):
         Notes:
             If `axis` is `None`, be cautious when `xs` is multidimensional, as it might cause unexpected behavior.
             `axis=-2` is specified by the `BatchRegressor` class since the time dimension is the second-to-last dimension.
+            Higher-degree components with only rounding-scale residuals are returned as zero.
         """
-        super(GramSchmidt, self).__init__(xs)
+        super(GramSchmidt, self).__init__(_as_float_array(xs))
         if axis is None:
             warnings.warn(
                 "Note that axis is set to `None`. Be careful when xs is multidimensional.",
@@ -205,11 +208,21 @@ class GramSchmidt(BasePolynomial):
             base = self[1] * self[n - 1]
         else:
             base = self.xs
-        out = base - base.mean(axis=self.axis, keepdims=True)
-        for i in range(self.offset(n), n):
+        out = _center(base, self.axis)
+        start = self.offset(n)
+        for i in range(start, n):
             out -= (base * self[i]).sum(axis=self.axis, keepdims=True) * self[i]
-        out *= (out * out).sum(axis=self.axis, keepdims=True) ** (-0.5)
-        return out
+        norm_sq = (out * out).sum(axis=self.axis, keepdims=True)
+        backend = import_backend(out)
+        degenerate = norm_sq == 0
+        if n > 1:
+            # Compare squared norms per series, with a rounding margin for each projection.
+            eps = backend.finfo(out.dtype).eps
+            base_norm_sq = (base * base).sum(axis=self.axis, keepdims=True)
+            tolerance = 8 * (1 + n - start) * eps
+            degenerate = degenerate | (norm_sq <= base_norm_sq * tolerance**2)
+        safe_norm_sq = backend.where(degenerate, 1.0, norm_sq)
+        return backend.where(degenerate, 0.0, out / safe_norm_sq**0.5)
 
 
 __all__ = [name for name, cls in inspect.getmembers(sys.modules[__name__], inspect.isclass)]

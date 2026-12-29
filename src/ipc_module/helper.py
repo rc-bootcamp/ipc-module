@@ -48,12 +48,30 @@ def backend_std(mat, *args, **kwargs):
         return mat.std(*args, **kwargs)
 
 
-def zeros_like(mat, shape=None):
-    module = importlib.import_module(mat.__class__.__module__)
-    if shape is None:
-        return module.zeros_like(module.broadcast_to(mat, mat.shape))
+def _as_float_array(mat):
+    if get_backend_name(mat) == "torch":
+        return mat if mat.is_floating_point() or mat.is_complex() else mat + 0.0
+    return mat.astype(np.float64) if mat.dtype.kind in "biu" else mat
+
+
+def _center(mat, axis):
+    # Shift first so a constant float series becomes exactly zero.
+    if axis is None:
+        shifted = mat - mat.reshape(-1)[0]
     else:
-        return module.zeros_like(module.broadcast_to(mat.flatten()[0], shape))
+        idx = [slice(None)] * mat.ndim
+        idx[axis] = slice(0, 1)
+        shifted = mat - mat[tuple(idx)]
+    return shifted - shifted.mean(axis=axis, keepdims=True)
+
+
+def zeros_like(mat, shape=None):
+    module = import_backend(mat)
+    if shape is None:
+        return module.zeros_like(mat)
+    if get_backend_name(mat) == "torch":
+        return mat.new_zeros(shape)
+    return module.zeros_like(mat, shape=shape)
 
 
 @functools.cache
@@ -70,17 +88,22 @@ def make_degree_list(s, m=None):
 
 
 def multi_combination(arr, *num):
-    if len(num) == 0:
+    if not num:
         yield ()
         return
-    length = len(arr)
-    if length < num[0] or num[0] < 0:
+    size, *rest = num
+    if not 0 <= size <= len(arr):
         return
-    itl = itertools.combinations(arr, num[0])
-    itr = list(itertools.combinations(arr, length - num[0]))[::-1]
-    for left, right in zip(itl, itr, strict=False):
-        for out in multi_combination(right, *num[1:]):
-            yield left, *out
+    if not rest:
+        yield from ((selected,) for selected in itertools.combinations(arr, size))
+        return
+    values = tuple(arr)
+    for indices in itertools.combinations(range(len(values)), size):
+        selected = tuple(values[idx] for idx in indices)
+        used = set(indices)
+        remaining = tuple(val for idx, val in enumerate(values) if idx not in used)
+        for selection in multi_combination(remaining, *rest):
+            yield selected, *selection
 
 
 @functools.cache
@@ -94,14 +117,12 @@ def multi_combination_length(length, *num):
 
 
 def make_delay_list(delay_range, degree_tuple):
-    @functools.cache
-    def _make_delay_list_wrapper(a1, a2):
-        return list(map(lambda v: sum(v, ()), multi_combination(a1, *a2)))
+    return [
+        sum(selection, ())
+        for selection in multi_combination(delay_range, *Counter(degree_tuple).values())
+    ]
 
-    return _make_delay_list_wrapper(delay_range, Counter(degree_tuple).values())
 
-
-@functools.cache
 def make_permutation(length, seed=None, rnd=None, tolist=True):
     perm = np.arange(length, dtype=np.int32)
     if rnd is None:
@@ -113,36 +134,65 @@ def make_permutation(length, seed=None, rnd=None, tolist=True):
         return perm
 
 
+def _is_int(value):
+    return isinstance(value, (int, np.integer)) and not isinstance(value, bool)
+
+
+def _validate_surrogate_num(surrogate_num):
+    if not _is_int(surrogate_num) or surrogate_num < 0:
+        raise ValueError("surrogate_num must be a non-negative integer")
+
+
+def _iter_ipc_candidates(degree_sum, delay_max, zero_offset):
+    if _is_int(degree_sum):
+        degree_sum = [degree_sum]
+    elif not isinstance(degree_sum, (tuple, list)):
+        raise TypeError("degree_sum must be an integer, tuple or list")
+    if _is_int(delay_max):
+        delay_max = [delay_max] * len(degree_sum)
+    elif not isinstance(delay_max, list):
+        raise TypeError("delay_max must be an integer or a list of integers")
+    if len(degree_sum) != len(delay_max):
+        raise ValueError("degree_sum and delay_max must have the same length")
+    if isinstance(zero_offset, bool):
+        start = 0 if zero_offset else 1
+    elif _is_int(zero_offset) and zero_offset >= 0:
+        start = int(zero_offset)
+    else:
+        raise ValueError("zero_offset must be a bool or a non-negative integer")
+
+    for degree, delay in zip(degree_sum, delay_max, strict=True):
+        if _is_int(degree) and degree > 0:
+            degrees = make_degree_list(int(degree))
+        elif isinstance(degree, tuple) and degree and all(_is_int(d) and d > 0 for d in degree):
+            degrees = [tuple(sorted(map(int, degree), reverse=True))]
+        else:
+            raise ValueError(
+                "each degree must be a positive integer or a tuple of positive integers"
+            )
+        if not _is_int(delay) or delay < 0:
+            raise ValueError("each delay_max must be a non-negative integer")
+        delay_range = range(start, start + int(delay))
+        for degree_tuple in degrees:
+            length = multi_combination_length(len(delay_range), *Counter(degree_tuple).values())
+            if length:
+                yield degree_tuple, delay_range, length
+
+
 def count_ipc_candidates(
-    degree_sum: int | list = 1,
-    delay_max: int | list = 100,
-    maximum_component: int = None,
-    zero_offset: bool = True,
+    degree_sum: int | tuple | list = 1,
+    delay_max: int | list[int] = 100,
+    maximum_component: int | None = None,
+    zero_offset: bool | int = True,
     surrogate_num: int = 1000,
 ):
-    # Sum of degrees to be calculated.
-    if type(degree_sum) is list:
-        degree_sum = np.sort(np.unique(degree_sum)).tolist()
-    else:
-        degree_sum = [degree_sum]
-    # Range of delays to be calculated.
-    if type(delay_max) is int:
-        delay_max = [delay_max]
-    degree_tuples, delay_ranges = [], []
-    for degree, delay in zip(degree_sum, delay_max, strict=False):
-        degree_tuple = make_degree_list(degree)
-        if maximum_component is not None:
-            degree_tuple = list(filter(lambda t: len(t) <= maximum_component, degree_tuple))
-        degree_tuples += degree_tuple
-        delay_ranges += [range(0 if zero_offset else 1, delay + 1)] * len(degree_tuple)
-    # Calculate the number of iterations (# of regressor calls).
-    total_length = [
-        multi_combination_length(len(delay_range), *Counter(degree_tuple).values())
-        for degree_tuple, delay_range in zip(degree_tuples, delay_ranges, strict=False)
-    ]
-    total_length = [v for v in total_length if v > 0]
-    total_length = sum(total_length) + surrogate_num * len(total_length)
-    return total_length
+    """Return the number of base and surrogate regression calls for the given settings."""
+    _validate_surrogate_num(surrogate_num)
+    return sum(
+        length + surrogate_num
+        for degree_tuple, _, length in _iter_ipc_candidates(degree_sum, delay_max, zero_offset)
+        if maximum_component is None or len(degree_tuple) <= maximum_component
+    )
 
 
 def truncate_tuple(tup: tuple[int], max_length=5):
@@ -369,4 +419,8 @@ def visualize_dataframe(
     return out
 
 
-__all__ = [name for name, cls in inspect.getmembers(sys.modules[__name__], inspect.isroutine)]
+__all__ = [
+    name
+    for name, cls in inspect.getmembers(sys.modules[__name__], inspect.isroutine)
+    if not name.startswith("_")
+]

@@ -8,7 +8,6 @@ __all__ = ["UnivariateViewer", "UnivariateProfiler"]
 
 import functools
 import os
-from collections import Counter
 
 import joblib
 import numpy as np
@@ -17,12 +16,13 @@ import polars.selectors as cs
 
 from . import config, polynomial
 from .helper import (
+    _as_float_array,
+    _iter_ipc_candidates,
+    _validate_surrogate_num,
     get_backend_name,
     import_backend,
-    make_degree_list,
     make_delay_list,
     make_permutation,
-    multi_combination_length,
     truncate_tuple,
     zeros_like,
 )
@@ -36,7 +36,7 @@ class UnivariateViewer(object):
     This class does not have the original time series (i.e., `us` and `xs`), so it cannot calculate IPC.
     """
 
-    def __init__(self, path: str, method: int | tuple | None = None):
+    def __init__(self, path: str | os.PathLike[str] | None, method: int | tuple | None = None):
         """
         Parameters:
             path (str): File path to load results.
@@ -55,7 +55,7 @@ class UnivariateViewer(object):
         self.backend = np
         if path is None:
             self.results = {}
-            self.rank = []
+            self.rank = np.array(0)
             self.info = {}
         else:
             self.load(path, method=method)
@@ -139,7 +139,8 @@ class UnivariateViewer(object):
         if name == "torch":
             return self.backend.from_numpy(val).to(self.us.device)
         elif name == "cupy":
-            return self.backend.asarray(val)
+            with self.us.device:
+                return self.backend.asarray(val)
         else:
             return val
 
@@ -157,10 +158,22 @@ class UnivariateViewer(object):
 
     def calc_surr_max(self, key=None, surr=None, max_scale=1.0):
         if surr is None:
-            surr = self.to_numpy(self.results[key][2])
+            surr = self.results[key][2]
         surr = self.to_numpy(surr)
-        surr_max = np.max(surr, axis=0)
-        return surr_max * max_scale
+        if surr.shape[0] == 0:
+            return np.zeros(surr.shape[1:], dtype=surr.dtype)
+        return np.max(surr, axis=0) * max_scale
+
+    def _filter_ipc(self, base, surr, max_scale):
+        if surr.shape[0] == 0:
+            return base
+        return np.where(base > self.calc_surr_max(surr=surr, max_scale=max_scale), base, 0)
+
+    @staticmethod
+    def _select_batch(values, extracted_batch):
+        # Move the sample axis out of the way before indexing the batch axes.
+        values = np.moveaxis(values[..., 0], 0, -1)
+        return np.moveaxis(values[(*extracted_batch, slice(None))], -1, 0)
 
     def to_dataframe(
         self,
@@ -194,12 +207,11 @@ class UnivariateViewer(object):
             ```
         """
         keys = list(self.keys(method))
-        batch = (slice(None), *extracted_batch, 0)
-        max_length = max([len(key) for key in keys]) if len(keys) > 0 else 0
+        rank = self.rank[extracted_batch]
+        max_length = max(map(len, keys), default=0)
         degrees, components, delays, ipcs = [], [], [], []
-        for degree_tuple, (delay, base, surr) in tqdm(
-            self.items(method), total=len(keys), leave=leave, disable=not config.SHOW_PROGRESS_BAR
-        ):
+        for degree_tuple in tqdm(keys, leave=leave, disable=not config.SHOW_PROGRESS_BAR):
+            delay, base, surr = self[degree_tuple]
             degrees.append(np.full(len(delay), sum(degree_tuple), dtype=np.int32))
             c_mat = np.full((len(delay), max_length), -1, dtype=np.int32)
             c_mat[:, : len(degree_tuple)] = degree_tuple
@@ -207,12 +219,9 @@ class UnivariateViewer(object):
             d_mat = np.full((len(delay), max_length), -1, dtype=np.int32)
             d_mat[:, : len(degree_tuple)] = delay
             delays.append(d_mat)
-            ipc = base[batch] * (
-                base[batch]
-                > self.calc_surr_max(surr=surr[batch], key=degree_tuple, max_scale=max_scale)
-            )
-            ipcs.append(ipc)
-        rank = self.rank
+            base = self._select_batch(base, extracted_batch)
+            surr = self._select_batch(surr, extracted_batch)
+            ipcs.append(self._filter_ipc(base, surr, max_scale))
         if max_length == 0:
             degrees = np.empty((0,), dtype=np.int32)
             components = np.empty((0,), dtype=np.int32)
@@ -224,9 +233,9 @@ class UnivariateViewer(object):
             delays = np.concatenate(delays, axis=0)
             ipcs = np.concatenate(ipcs, axis=0)
         if squeeze:
-            batch_shape = [dim for dim in ipcs.shape[1:] if dim != 1]
-            ipcs = ipcs.reshape(-1, *batch_shape)
-            rank = rank.reshape(batch_shape)
+            axes = tuple(axis for axis, size in enumerate(rank.shape) if size == 1)
+            ipcs = ipcs.squeeze(axis=tuple(axis + 1 for axis in axes))
+            rank = rank.squeeze(axis=axes)
         df = pl.DataFrame(
             {
                 "degree": np.array(degrees),
@@ -239,12 +248,16 @@ class UnivariateViewer(object):
             }
         )
         if truncate_by_rank:
+            rounding = 8 * np.finfo(ipcs.dtype).eps if ipcs.dtype.kind == "f" else 0
             for idx in np.ndindex(*ipcs.shape[1:]):
                 col = f"ipc_{'_'.join(map(str, idx))}"
+                limit = float(rank[idx])
+                # Do not drop a component just because the sum rounded above the rank.
+                limit += rounding * limit
                 df = df.sort(pl.col(col), descending=True)
-                df = df.with_columns(pl.col(col).cum_sum().name.prefix("acc_"))
+                df = df.with_columns(pl.col(col).cast(pl.Float64).cum_sum().name.prefix("acc_"))
                 df = df.with_columns(
-                    pl.when(pl.col(f"acc_{col}") > rank[(*idx,)])
+                    pl.when(pl.col(f"acc_{col}") > limit)
                     .then(0.0)
                     .otherwise(pl.col(col))
                     .alias(col)
@@ -271,19 +284,13 @@ class UnivariateViewer(object):
             ipc_2_1 = viewer.total(method=(2, 1))  # Calculate total IPCs for degree tuple (2, 1)
             ```
         """
-        ipcs = []
-        for degree_tuple in self.keys(method):
-            res = self[degree_tuple]
-            if res is None:
-                continue
-            _delay, base, surr = res
-            ipcs.append(
-                base * (base > self.calc_surr_max(surr=surr, key=degree_tuple, max_scale=max_scale))
-            )
-        if len(ipcs) > 0:
+        ipcs = [
+            self._filter_ipc(base, surr, max_scale) for _, (_, base, surr) in self.items(method)
+        ]
+        if ipcs:
             return np.concatenate(ipcs, axis=0).sum(axis=0)[..., 0]
 
-    def save(self, path: str, **kwargs):
+    def save(self, path: str | os.PathLike[str], **kwargs):
         """
         Saves the profiling results to a specified file path in either `.npz` or joblib format.
 
@@ -295,12 +302,20 @@ class UnivariateViewer(object):
             If the extension is `.npz`, the results are saved in compressed format using [`numpy.savez_compressed`](https://numpy.org/doc/stable/reference/generated/numpy.savez_compressed.html).
             Otherwise, they are saved using [`joblib.dump`](https://joblib.readthedocs.io/en/latest/generated/joblib.dump.html).
 
-            `kwargs` can be used to store any additional metadata or information you want to associate with the profiling results.
+            NPZ metadata must be representable as NumPy arrays without object dtype.
+            Only load joblib files from trusted sources.
         """
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        if self.backend_name == "torch":
-            self.backend.cuda.synchronize(self.us.device)
-        if path.endswith(".npz"):
+        path = os.fspath(path)
+        is_npz = path.endswith(".npz")
+        if is_npz:
+            metadata = {}
+            for key, value in kwargs.items():
+                arr = np.asarray(value)
+                if arr.dtype.hasobject:
+                    raise ValueError(f"NPZ metadata {key!r} cannot contain Python objects")
+                metadata[f"kwargs/{key}"] = arr
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        if is_npz:
             with open(path, mode="wb") as f:
                 np.savez_compressed(
                     f,
@@ -309,7 +324,7 @@ class UnivariateViewer(object):
                         for degree_tuple, (delay, base, surr) in self.items()
                         for key, val in dict(delay=delay, base=base, surr=surr).items()
                     },
-                    **{f"kwargs/{key}": value for key, value in kwargs.items()},
+                    **metadata,
                     rank=self.rank,
                 )
         else:
@@ -320,49 +335,42 @@ class UnivariateViewer(object):
                     compress=True,
                 )
 
-    def load(self, path: str, method: int | tuple | None = None):
+    def load(self, path: str | os.PathLike[str], method: int | tuple | None = None):
+        """Load results, optionally selecting degrees. Only load trusted joblib files."""
+        path = os.fspath(path)
+        predicate = self.filter_by(method)
         if path.endswith(".npz"):
-            with open(path, mode="rb") as f:
-                npz = np.load(f)
-                keys = sorted(
-                    [
-                        tuple(map(int, degree_str.split("_")))
-                        for degree_str in set(
-                            key.split("/")[0]
-                            for key in npz.keys()
-                            if key != "rank" and not key.startswith("kwargs")
-                        )
-                    ],
-                    key=lambda v: (sum(v), *v),
-                )
-                if method is not None:
-                    keys = filter(self.filter_by(method), keys)
-                func = dict(
-                    # delay=lambda v: list(map(tuple, v)),
-                    delay=np.asarray,
-                    base=np.asarray,
-                    surr=np.asarray,
-                )
-                self.results = {
-                    degree: tuple(
-                        func[name](npz[f"{'_'.join(map(str, degree))}/{name}"])
-                        for name in ["delay", "base", "surr"]
+            with np.load(path, allow_pickle=False) as npz:
+                degrees = {
+                    tuple(map(int, key.split("/", 1)[0].split("_")))
+                    for key in npz.files
+                    if key.endswith("/base") and not key.startswith("kwargs/")
+                }
+                results = {}
+                for degree in sorted(degrees, key=lambda value: (sum(value), *value)):
+                    if predicate is not None and not predicate(degree):
+                        continue
+                    prefix = "_".join(map(str, degree))
+                    results[degree] = tuple(
+                        npz[f"{prefix}/{name}"] for name in ("delay", "base", "surr")
                     )
-                    for degree in keys
+                rank = npz["rank"]
+                info = {
+                    key.removeprefix("kwargs/"): npz[key]
+                    for key in npz.files
+                    if key.startswith("kwargs/")
                 }
-                self.rank = npz["rank"]
-                rest = {
-                    key.split("/")[1]: npz[key] for key in npz.keys() if key.startswith("kwargs")
-                }
-
         else:
             with open(path, mode="rb") as f:
-                self._results, self.rank, *rest = joblib.load(f)
-            if len(rest) > 0:
-                rest = rest[0]
-            else:
-                rest = {}
-        self.info = rest
+                results, rank, *rest = joblib.load(f)
+            if predicate is not None:
+                results = {key: value for key, value in results.items() if predicate(key)}
+            info = rest[0] if rest else {}
+        self._set_rank(rank)
+        self.results, self.info = results, info
+
+    def _set_rank(self, rank):
+        self.rank = rank
 
 
 class UnivariateProfiler(UnivariateViewer):
@@ -393,7 +401,7 @@ class UnivariateProfiler(UnivariateViewer):
             xs (Any): Output time series. Must be at least 2D (shape: [t, ..., N]).
             poly_name (str, optional): Polynomial class name to use, selectable from the `polynomial` module.
             poly_param (dict | None, optional): Parameters for the polynomial class.
-            surrogate_num (int, optional): Number of surrogate datasets to generate.
+            surrogate_num (int, optional): Number of surrogate datasets to generate. Zero disables surrogate thresholding.
             surrogate_seed (int, optional): Random seed for generating surrogate data.
             axis1 (int, optional): Axis for time steps; `us` and `xs` must match along this axis.
             axis2 (int, optional): Axis for variables; defaults to -1 (last axis) for both `us` and `xs`.
@@ -432,25 +440,33 @@ class UnivariateProfiler(UnivariateViewer):
             | `normalize` | If `True`, scales the data to unit variance. | `False` |
             | `threshold_mode` | Determines the singular value thresholding mode, either 'linear' or 'sqrt'. | `'linear'` |
         """
-        assert get_backend_name(us) in ["numpy", "cupy", "torch"]
-        assert get_backend_name(xs) in ["numpy", "cupy", "torch"]
-        assert get_backend_name(us) == get_backend_name(xs)
-        assert us.ndim >= 2 and xs.ndim >= 2, "us and xs should be multidimensional."
-        assert axis1 != axis2, "axis1 and axis2 should be different"
-        assert us.shape[axis1] == xs.shape[axis1], "should share the same time steps."
-        assert us.shape[axis2] == 1, (
-            f"us should be univariate (`us.shape[{axis2}] = 1`) but us's shape is {us.shape}."
-        )
-        assert hasattr(polynomial, poly_name), f"polynomial class named {poly_name} not found."
+        backend_name = get_backend_name(us)
+        if backend_name not in ("numpy", "cupy", "torch") or backend_name != get_backend_name(xs):
+            raise TypeError("us and xs must use the same NumPy, CuPy, or PyTorch backend")
+        if us.ndim < 2 or xs.ndim < 2:
+            raise ValueError("us and xs must both have time and variable axes")
+        if backend_name in ("cupy", "torch") and us.device != xs.device:
+            raise ValueError("us and xs must be on the same device")
+        _validate_surrogate_num(surrogate_num)
+        poly_class = getattr(polynomial, poly_name, None)
+        if (
+            not isinstance(poly_class, type)
+            or not issubclass(poly_class, polynomial.BasePolynomial)
+            or poly_class is polynomial.BasePolynomial
+        ):
+            raise ValueError(f"unknown polynomial class: {poly_name!r}")
         self.axis1, self.axis2 = axis1, axis2
         self.backend = import_backend(us)
-        self.us = self.backend.moveaxis(us, [self.axis1, self.axis2], [-2, -1])
-        xs = self.backend.moveaxis(xs, [self.axis1, self.axis2], [-2, -1])
+        self.us = _as_float_array(self.backend.moveaxis(us, [axis1, axis2], [-2, -1]))
+        xs = self.backend.moveaxis(xs, [axis1, axis2], [-2, -1])
+        if self.us.shape[-2] != xs.shape[-2]:
+            raise ValueError("us and xs must have the same number of time steps")
+        if self.us.shape[-1] != 1:
+            raise ValueError("us must be univariate")
+        self.batch_shape = np.broadcast_shapes(self.us.shape[:-2], xs.shape[:-2])
         if poly_param is None:
             poly_param = {}
-        self.poly_cls = functools.partial(
-            getattr(polynomial, poly_name), axis=-2, **poly_param
-        )  # NOTE: GramSchmidt requires axis to be normalized
+        self.poly_cls = functools.partial(poly_class, axis=-2, **poly_param)
         self.poly = self.poly_cls(self.us)
         self.regressor = BatchRegressor(xs, **regressor_kws)
         length = self.us.shape[-2]
@@ -464,14 +480,15 @@ class UnivariateProfiler(UnivariateViewer):
             self.perms[idx] = make_permutation(length, rnd=rnd, tolist=False)
         self.perms = self.to_backend(self.perms)
         self.results = dict()
-        if self.backend_name == "torch":
-            # Pytorch wrapper
-            if not hasattr(self.backend, "concatenate"):
-                self.backend.concatenate = self.backend.concat
 
     @property
     def rank(self):
-        return self.to_numpy(self.regressor.rank)
+        if hasattr(self, "_loaded_rank"):
+            return self._loaded_rank
+        return np.broadcast_to(self.to_numpy(self.regressor.rank), self.batch_shape)
+
+    def _set_rank(self, rank):
+        self._loaded_rank = rank
 
     def calc(
         self,
@@ -490,13 +507,10 @@ class UnivariateProfiler(UnivariateViewer):
             method (int | tuple | None, optional): Filter method (refer to `filter_by` method).
 
         Notes:
-            The following table explains how `degree_sum` and `delay_max` parameters work together:
-
-            | `degree_sum` | `delay_max` | Description |
-            |-|-|-|
-            | `int` | `int` | Calculate IPCs for all degree tuples with the specified degree sum and delay range. |
-            | `list` | `list` | Calculate IPCs for each degree sum with corresponding delay ranges from the lists. |
-            | Other combinations | - | Raises an assertion error. |
+            A top-level list or tuple combines degree sums. Use a nested tuple (e.g. `[(2, 1)]`)
+            to select a specific set of degrees. An integer `delay_max` applies to every entry;
+            a list must have one value per entry. The largest evaluated delay cannot exceed `offset`.
+            Calculating after `load` replaces the loaded data rather than mixing results from different series.
 
         Examples:
             ```python
@@ -508,61 +522,42 @@ class UnivariateProfiler(UnivariateViewer):
             profiler.calc(5, 10, method=-2)  # (4, 1), (3, 2) with delays 0 to 9.
             ```
         """
-        assert type(degree_sum) in [int, tuple, list], "degree_sum should be int, tuple, or list."
-        assert type(delay_max) in [int, list], "delay_max should be int or list."
-
-        if type(degree_sum) is int:  # Sum of degrees to evaluate.
-            degree_sum = [degree_sum]
-        if type(delay_max) is int:  # Range of maximum delays.
-            delay_max = [delay_max] * len(degree_sum)
-        assert len(degree_sum) == len(delay_max)
-
-        all_degree_tuples, all_delay_ranges = [], []
-        for degree, delay in zip(degree_sum, delay_max, strict=True):
-            degree_tuples = make_degree_list(degree)
-            if method is not None:
-                degree_tuples = list(filter(self.filter_by(method), degree_tuples))
-            all_degree_tuples += degree_tuples
-            if type(zero_offset) is int:
-                all_delay_ranges += [range(zero_offset, zero_offset + delay)] * len(degree_tuples)
-            elif zero_offset:
-                all_delay_ranges += [range(0, delay)] * len(degree_tuples)
-            else:
-                all_delay_ranges += [range(1, delay + 1)] * len(degree_tuples)
-
-        # Calculate the number of iteration (# of regressor call).
-        total_length = [
-            multi_combination_length(len(delay_range), *Counter(degree_tuple).values())
-            for degree_tuple, delay_range in zip(all_degree_tuples, all_delay_ranges, strict=True)
+        predicate = self.filter_by(method)
+        candidates = [
+            candidate
+            for candidate in _iter_ipc_candidates(degree_sum, delay_max, zero_offset)
+            if predicate is None or predicate(candidate[0])
         ]
-        total_length = [v for v in total_length if v > 0]
-        total_length = sum(total_length) + len(self.perms) * len(total_length)
+        offset = self.regressor.offset
+        for _, delay_range, _ in candidates:
+            if delay_range[-1] > offset:
+                raise ValueError(f"maximum delay {delay_range[-1]} exceeds offset {offset}")
+        if candidates and hasattr(self, "_loaded_rank"):
+            del self._loaded_rank
+            self.results.clear()
+            self.info = {}
 
-        # Main loops.
-        pbar = tqdm(total=total_length, disable=not config.SHOW_PROGRESS_BAR)
-        for degree_tuple, delay_range in zip(all_degree_tuples, all_delay_ranges, strict=True):
-            pbar.set_description(f"{truncate_tuple(degree_tuple)}")
-            delay_list = make_delay_list(delay_range, degree_tuple)
-            if len(delay_list) == 0:
-                continue
-            # Surrogate IPCs.
-            ipc_surr = None
-            delays = list(range(1, len(degree_tuple) + 1))
-            for idx, perm in enumerate(self.perms):
-                out = self.regressor(
-                    self.poly, degree_tuple, delays, formatter=(..., perm, slice(None))
-                )
-                if ipc_surr is None:
-                    ipc_surr = zeros_like(self.us, (len(self.perms), *out.shape))
-                ipc_surr[idx] = out
+        total = sum(length + len(self.perms) for _, _, length in candidates)
+        with tqdm(total=total, disable=not config.SHOW_PROGRESS_BAR) as pbar:
+            for degree_tuple, delay_range, _ in candidates:
+                pbar.set_description(truncate_tuple(degree_tuple))
+                delay_list = make_delay_list(delay_range, degree_tuple)
+                remaining = iter(delay_list)
+                out = self.regressor(self.poly, degree_tuple, next(remaining))
+                ipc_base = zeros_like(out, (len(delay_list), *out.shape))
+                ipc_base[0] = out
                 pbar.update(1)
-            # Base IPCs.
-            ipc_base = None
-            for idx, delays in enumerate(delay_list):
-                out = self.regressor(self.poly, degree_tuple, delays)
-                if ipc_base is None:
-                    ipc_base = zeros_like(self.us, (len(delay_list), *out.shape))
-                ipc_base[idx] = out
-                pbar.update(1)
-            self.results[degree_tuple] = (delay_list, ipc_base, ipc_surr)
-        pbar.close()
+                for idx, delays in enumerate(remaining, start=1):
+                    ipc_base[idx] = self.regressor(self.poly, degree_tuple, delays)
+                    pbar.update(1)
+
+                ipc_surr = zeros_like(out, (len(self.perms), *out.shape))
+                # Keep the original surrogate delays when they fit in the available history.
+                start = int(len(degree_tuple) <= offset)
+                delays = tuple(range(start, start + len(degree_tuple)))
+                for idx, perm in enumerate(self.perms):
+                    ipc_surr[idx] = self.regressor(
+                        self.poly, degree_tuple, delays, formatter=(..., perm, slice(None))
+                    )
+                    pbar.update(1)
+                self.results[degree_tuple] = (delay_list, ipc_base, ipc_surr)

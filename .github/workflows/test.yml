@@ -23,12 +23,13 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install ruff
-        id: install-ruff
-        run: |
-            python3 -m pip install ruff
+      - name: Install package and lint tool
+        run: python3 -m pip install -e . ruff
 
-      - name: Run tests
-        id: run-tests
-        run: |
-            ruff check src/ipc_module/
+      - name: Lint
+        run: ruff check src/ipc_module/ tests/
+
+      - name: Run regression tests
+        env:
+          MPLBACKEND: Agg
+        run: python3 -m unittest discover -s tests -v
