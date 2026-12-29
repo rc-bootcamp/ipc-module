@@ -334,6 +334,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Installation">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cupy-on-nvidia-gpus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CuPy on NVIDIA GPUs
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -673,6 +690,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Installation">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cupy-on-nvidia-gpus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CuPy on NVIDIA GPUs
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -804,6 +838,9 @@ It is also possible to measure the IPC for arbitrary input time series distribut
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>pip<span class="w"> </span>install<span class="w"> </span>ipc-module
 </span></code></pre></div>
 <p>Alternatively, you can use various project management tools (such as <code>uv</code>, <code>poetry</code>, <code>pipenv</code>, etc.) to install it.</p>
+<h3 id="cupy-on-nvidia-gpus">CuPy on NVIDIA GPUs</h3>
+<p>Follow the <a href="https://docs.cupy.dev/en/stable/install.html">official CuPy installation guide</a> to choose the CuPy package for your CUDA environment.
+If you install a CUDA-specific CuPy wheel, install plain <code>ipc-module</code> rather than <code>ipc-module[gpu]</code> to avoid installing a second CuPy package.</p>
 <h2 id="usage">Usage</h2>
 <p>In short, IPC is a metric that evaluates how much a system can process input time-series information.
 It generates various linear and nonlinear transformations of input time series using orthogonal polynomials without duplication.
@@ -844,7 +881,7 @@ When you use it, replace this <code>xs</code> with the time series of the system
 <div class="language-text highlight"><pre><span></span><code>shape of us: (101000, 1)
 shape of xs: (101000, 20, 100)
 </code></pre></div>
-<p>The response of the ESN, with spectral radius varying from 0.1 to 2.0 in 0.1 steps, is stored, so the shape of <code>xs</code> is <code>(100000, 20, 100)</code>.
+<p>The response of the ESN, with spectral radius varying from 0.1 to 2.0 in 0.1 steps, is stored, so the shape of <code>xs</code> is <code>(101000, 20, 100)</code>.
 In the next cell, we measure the IPC for this response <code>xs</code> all at once.
 Besides <code>numpy</code>, <code>pytorch</code> and <code>cupy</code> can also be used for fast computation on a GPU.
 This calculation is done using the <a href="profiler/#ipc_module.profiler.UnivariateProfiler"><code>profiler.UnivariateProfiler</code></a> class as follows:</p>
@@ -880,8 +917,16 @@ This calculation is done using the <a href="profiler/#ipc_module.profiler.Univar
 </span><span id="__span-2-30"><a id="__codelineno-2-30" name="__codelineno-2-30" href="#__codelineno-2-30"></a><span class="p">)</span>
 </span></code></pre></div>
 <p>In IPC, transformations of the input time series are calculated by varying the degree, which represents the strength of nonlinearity, and the delay of the input.
-The <a href="profiler/#ipc_module.profiler.UnivariateProfiler.calc"><code>calc</code></a> method calculates the IPC by specifying the degree and the corresponding maximum delay.
-The results can be saved in <code>npz</code> format using the <a href="profiler/#ipc_module.profiler.UnivariateViewer.save"><code>save</code></a> method.</p>
+The <a href="profiler/#ipc_module.profiler.UnivariateProfiler.calc"><code>calc</code></a> method calculates IPC for the specified degree and delay range.
+The results can be saved in <code>npz</code> format using the <a href="profiler/#ipc_module.profiler.UnivariateViewer.save"><code>save</code></a> method.
+NPZ metadata must not require Python object arrays.
+Only load joblib results from trusted sources.</p>
+<p><code>delay_max</code> is the number of delays to try, not the largest delay.
+By default, a value of <code>5</code> tries delays <code>0</code> through <code>4</code>.
+The largest delay cannot exceed the profiler's <code>offset</code>.
+Set <code>surrogate_num=0</code> to report IPC without surrogate thresholding.</p>
+<p>Rank is estimated from the singular values of the state samples after <code>offset</code>.
+Recomputing results from version 1.0.1 may change the reported rank and IPC, especially for differently scaled state data.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">degrees</span> <span class="o">=</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">4</span><span class="p">,</span> <span class="mi">5</span><span class="p">,</span> <span class="mi">6</span><span class="p">]</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">taus</span> <span class="o">=</span> <span class="p">[</span><span class="mi">200</span><span class="p">,</span> <span class="mi">100</span><span class="p">,</span> <span class="mi">50</span><span class="p">,</span> <span class="mi">20</span><span class="p">,</span> <span class="mi">10</span><span class="p">,</span> <span class="mi">5</span><span class="p">]</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="k">for</span> <span class="n">deg</span><span class="p">,</span> <span class="n">tau</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">degrees</span><span class="p">,</span> <span class="n">taus</span><span class="p">,</span> <span class="n">strict</span><span class="o">=</span><span class="kc">True</span><span class="p">):</span>
